@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Racing Horses</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #87CEEB; touch-action: none; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+        input { width: 260px; padding: 14px; margin: 8px 0; border-radius: 10px; border: none; font-size: 18px; box-sizing: border-box; }
+        a.policyLink { color: #00BFFF; text-decoration: underline; }
+        a.policyLink:hover { color: #55ccff; }
+    </style>
+</head>
+<body>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script src="https://cdn.paddle.com/paddle/v2/paddle.js"></script>
+
+<script>
+// ====================== SETTINGS ======================
+// NOTE: this version of the game uses TWO separate Supabase Edge
+// Functions, each with its own URL after deployment:
+//   - Server 1 (server1-webhook.ts, slug "websocket-server") accepts
+//     Paddle's webhook and grants skins. This frontend never calls it
+//     directly — only Paddle talks to it, when it sends a payment
+//     confirmation. Server 1's URL needs to be entered in the Paddle
+//     dashboard as the Webhook URL; it does not belong in the frontend.
+//   - Server 2 (server2-frontend-api.ts, slug "bright-task") serves
+//     this frontend directly: login, registration, scores, reading
+//     owned skins, and now also the fixed-choice report/message system.
+//     Its URL is the one needed below.
+var SUPABASE_FN_URL = "https://mupqbningxexleowifsa.supabase.co/functions/v1/bright-task";
+
+// Supabase public key — needed so the browser can call the function at
+// all (this is NOT a secret key, it belongs in the frontend).
+var SUPABASE_PUBLIC_KEY = "sb_publishable_87zj-89u9B3V-fZ0_SAoAg_hmTgCwvn";
+
+// Public Paddle client token — also not a secret.
+var PADDLE_CLIENT_TOKEN = "live_b79bf88f3407b218ca5b120042a";
+
+var PADDLE_PRICE_IDS = {
+    ginger:  "pri_01m175zj9ftc40jma18nxw2bc8",
+    spotted: "pri_01m175ybn64j3zawfrpm19sbm4",
+    white:   "pri_01m175x86tvq9zgq1nmzk3mpmq",
+    unicorn: "pri_01m175rd1yyzpdqjs4hmtdrnpv"
+};
+
+// Public policies page: Refund Policy, Privacy Policy, Terms of Service.
+// Shown (as a link) before account creation/login and before any
+// purchase, per the consent requirement below.
+var POLICY_URL = "https://denis19sl02-sketch.github.io/Racing-Horses-Refund-policy-Privacy-policy-Terms-of-service/";
+// =========================================================
+
+var scene, camera, renderer;
+var session = null; // { sessionToken, state: {...} } — session.state.username is the Racing Horses Account currently logged in
+
+function initEngine() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x87CEEB);
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    document.body.appendChild(renderer.domElement);
+
+    var ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+    scene.add(ambientLight);
+    var dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+    dirLight.position.set(5, 10, 7);
+    scene.add(dirLight);
+
+    window.addEventListener('resize', function() {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    if (window.Paddle) {
+        Paddle.Environment.set("production");
+        Paddle.Initialize({ token: PADDLE_CLIENT_TOKEN });
+    }
+    // Demo mode: if there's no saved session at all, first let the
+    // player clear 10 fences on the free brown horse WITHOUT an account.
+    // If a session already exists, demo isn't needed — check the
+    // session right away and go to the menu (this is the "log in once,
+    // never asked again" behavior). window.__gameInited guarantees
+    // initGame() runs once, not on every login.
+    var saved = getSavedSession();
+    if (saved && saved.sessionToken) {
+        initAuthFlow();
+    } else {
+        window.__demoMode = true;
+        showMenu();
+    }
+}
+
+var ui = document.createElement('div');
+ui.style.cssText = "position:fixed; top:0; left:0; width:100%; height:100%; z-index:1000; font-family: 'Arial Black', sans-serif;";
+document.body.appendChild(ui);
+
+// --- LOCAL STORAGE: only "who is currently logged in on this device".
+// The account data itself (password, skins, score) lives on the
+// server, not here.
+function getSavedSession() {
+    try { return JSON.parse(localStorage.getItem('racingHorsesSession')); } catch (e) { return null; }
+}
+function saveSessionLocally(sessionToken, username) {
+    localStorage.setItem('racingHorsesSession', JSON.stringify({ sessionToken: sessionToken, username: username }));
+}
+
+// --- calls the backend function. apikey/Authorization = the Supabase
+// public key (always required so the function accepts the request at
+// all). "X-Player-Session" is passed separately in the headers when we
+// need to identify SPECIFICALLY the player's Racing Horses Account
+// (don't confuse the two different tokens: one lets Supabase let the
+// request through to the function, the other lets the backend know
+// which player account is currently making the request).
+function apiCall(action, opts) {
+    opts = opts || {};
+    var body = opts.body || {};
+    var auth = opts.auth || false;
+    var headers = {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLIC_KEY,
+        "Authorization": "Bearer " + SUPABASE_PUBLIC_KEY
+    };
+    // the specific game account's session is sent as a separate
+    // header, to avoid confusing it with the Supabase key itself
+    if (auth && session) headers["X-Player-Session"] = session.sessionToken;
+    // action is sent INSIDE the request body (body.action), not as a
+    // URL tail — this way the call always goes to the bare
+    // SUPABASE_FN_URL with no extra path segments, which is more
+    // reliable: some Supabase Edge Functions configurations don't pass
+    // extra path segments through to the code itself.
+    body.action = action;
+    return fetch(SUPABASE_FN_URL, { method: "POST", headers: headers, body: JSON.stringify(body) })
+        .then(function(res) {
+            return res.json().catch(function() { return {}; }).then(function(data) {
+                return { ok: res.ok, data: data };
+            });
+        });
+}
+
+function initAuthFlow() {
+    var saved = getSavedSession();
+    if (saved && saved.sessionToken) {
+        session = { sessionToken: saved.sessionToken };
+        apiCall('state', { auth: true }).then(function(r) {
+            if (r.ok) { session.state = r.data.state; showMenu(); }
+            else { showAuthScreen(); }
+        });
+        return;
+    }
+    showAuthScreen();
+}
+
+// Small reusable consent line shown right above the submit button on
+// both the auth screen and the purchase-confirm screen. It is a plain
+// link to POLICY_URL (opens in a new tab) — no checkbox, per the
+// request: continuing past this screen (pressing LOG IN / CREATE
+// ACCOUNT / CONFIRM PURCHASE) is itself "agreeing", the link is there
+// so the player can read everything first if they want to.
+function policyConsentHtml() {
+    return '<p style="max-width:300px; text-align:center; font-size:12px; opacity:0.75; line-height:1.5; margin:14px 0 0;">' +
+        'By continuing, you agree to the ' +
+        '<a class="policyLink" href="' + POLICY_URL + '" target="_blank" rel="noopener">Refund Policy, Privacy Policy and Terms of Service</a>.' +
+        '</p>';
+}
+
+function showAuthScreen(mode, errorMsg) {
+    mode = mode || 'login';
+    errorMsg = errorMsg || '';
+    var isLogin = mode === 'login';
+    var errorHtml = errorMsg ? ('<p style="color:#ff5555; max-width:280px; text-align:center;">' + errorMsg + '</p>') : '';
+    ui.innerHTML =
+        '<div style="width:100%; height:100%; background:rgba(0,0,0,0.85); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+            '<h1 style="color:#00BFFF; margin-bottom:5px;">RACING HORSES</h1>' +
+            '<h2 style="margin-top:0; opacity:0.8;">' + (isLogin ? 'Log In' : 'Create Racing Horses Account') + '</h2>' +
+            errorHtml +
+            '<input id="authUsername" type="text" placeholder="Account name" autocomplete="off" />' +
+            '<input id="authPassword" type="password" placeholder="Password" autocomplete="off" />' +
+            '<button id="authSubmit" style="width:288px; padding:16px; margin-top:10px; background:#1E90FF; color:white; border:none; border-radius:12px; font-size:20px; font-weight:bold; cursor:pointer;">' + (isLogin ? 'LOG IN' : 'CREATE ACCOUNT') + '</button>' +
+            '<button id="authSwitch" style="width:288px; padding:12px; margin-top:12px; background:transparent; color:#00BFFF; border:2px solid #00BFFF; border-radius:12px; font-size:16px; cursor:pointer;">' + (isLogin ? 'Create a new account instead' : 'I already have an account') + '</button>' +
+            policyConsentHtml() +
+        '</div>';
+    document.getElementById('authSwitch').onclick = function() { showAuthScreen(isLogin ? 'register' : 'login'); };
+    document.getElementById('authSubmit').onclick = function() { submitAuth(mode); };
+}
+
+function submitAuth(mode) {
+    var username = document.getElementById('authUsername').value.trim();
+    var password = document.getElementById('authPassword').value;
+    if (!username || !password) { showAuthScreen(mode, "Please fill in both fields."); return; }
+    apiCall(mode, { body: { username: username, password: password } }).then(function(r) {
+        if (!r.ok) { showAuthScreen(mode, r.data.error || "Something went wrong. Please try again."); return; }
+        window.__demoMode = false;
+        session = { sessionToken: r.data.sessionToken, state: r.data.state };
+        saveSessionLocally(r.data.sessionToken, r.data.state.username);
+        // A new account (just created for free) launches straight into
+        // SIMPLE mode (10 fences, brown horse) instead of showing the
+        // menu — as requested. Logging into an existing account
+        // (mode === 'login') still goes to the menu as before.
+        if (mode === 'register') window.__autoStartSimple = true;
+        showMenu();
+    });
+}
+
+function initGame() {
+    var sfxNeigh = new Audio('https://www.soundjay.com/nature/horse-neigh-1.mp3');
+    var sfxGallop = new Audio('https://www.soundjay.com/nature/horse-gallop-1.mp3');
+    var sfxWin = new Audio('https://cdn.freesound.org/previews/270/270402_5123851-lq.mp3');
+    var sfxLose = new Audio('https://www.myinstants.com/media/sounds/mario-dies.mp3');
+    sfxGallop.loop = true;
+
+    var audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function playHoofStep() {
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        var osc = audioCtx.createOscillator();
+        var g = audioCtx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(120, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+        g.gain.setValueAtTime(0.05, audioCtx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+        osc.connect(g); g.connect(audioCtx.destination);
+        osc.start(); osc.stop(audioCtx.currentTime + 0.1);
+    }
+
+    var skins = {
+        brown:   { body: 0x5d4037, hair: 0x221100, label: 'BROWN (FREE)' },
+        ginger:  { body: 0xd35400, hair: 0xa04000, label: 'GINGER $2', desc: 'A horse with a red-orange coat. This is a cosmetic change only. It does not affect speed, jumping, or any other gameplay mechanics. One-time purchase, unlocked forever on this account.' },
+        spotted: { body: 0xffffff, hair: 0x333333, isSpotted: true, label: 'SPOTTED $4', desc: 'A white horse with black spots. This is a cosmetic skin only. It does not affect gameplay, speed, or performance. One-time purchase, unlocked forever on this account.' },
+        white:   { body: 0xfafafa, hair: 0xdddddd, label: 'WHITE $6', desc: 'A horse with a white coat and light mane. This is a visual cosmetic only. No gameplay benefits are included. One-time purchase, unlocked forever on this account.' },
+        unicorn: { body: 0xfff0f5, hair: 0xff69b4, isUnicorn: true, label: 'UNICORN $8', desc: 'A fantasy-themed horse with a unicorn horn. This is a cosmetic item only. It does not provide any advantage in the game. One-time purchase, unlocked forever on this account.' }
+    };
+
+    var horse = new THREE.Group();
+    var bodyGroup = new THREE.Group();
+    horse.add(bodyGroup);
+
+    function applySkin() {
+        bodyGroup.clear();
+        var s = (session && session.state) ? (skins[session.state.selectedSkin] || skins.brown) : skins.brown;
+        var hMat = new THREE.MeshStandardMaterial({color: s.body});
+        var hairMat = new THREE.MeshStandardMaterial({color: s.hair});
+        var b = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.5, 4.5), hMat); b.position.y = 3;
+        var n = new THREE.Mesh(new THREE.BoxGeometry(0.9, 2.5, 1.2), hMat); n.position.set(0, 4.8, -1.8); n.rotation.x = 0.6;
+        var h = new THREE.Mesh(new THREE.BoxGeometry(1.2, 1.2, 2.2), hMat); h.position.set(0, 5.8, -2.8);
+        var m = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.2, 1.2), hairMat); m.position.set(0, 5.2, -1.6);
+        var t = new THREE.Mesh(new THREE.BoxGeometry(0.5, 3.0, 0.5), hairMat); t.position.set(0, 3.2, 2.5); t.rotation.x = -0.5;
+        if (s.isSpotted) {
+            for (var i = 0; i < 8; i++) {
+                var spot = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.15), new THREE.MeshStandardMaterial({color: 0x333333}));
+                spot.position.set(1.11, 3 + (Math.random()-0.5)*1.5, (Math.random()-0.5)*3.5);
+                bodyGroup.add(spot);
+            }
+        }
+        if (s.isUnicorn) {
+            var horn = new THREE.Mesh(new THREE.ConeGeometry(0.2, 1.5, 8), new THREE.MeshStandardMaterial({color: 0xffd700}));
+            horn.position.set(0, 6.8, -3.2); horn.rotation.x = -0.3;
+            bodyGroup.add(horn);
+        }
+        for (var j = 0; j < 4; j++) {
+            var leg = new THREE.Mesh(new THREE.BoxGeometry(0.7, 2.2, 0.7), hMat);
+            leg.position.set(j%2?1.1:-1.1, 1.1, j<2?2.0:-2.0);
+            bodyGroup.add(leg);
+        }
+        bodyGroup.add(b, n, h, t, m);
+    }
+    horse.scale.set(1.3, 1.3, 1.3);
+    applySkin();
+    scene.add(horse);
+
+    // Builds a horse mesh group for ANY skin, independent of the game
+    // horse above — used in the skin shop to show each coat as its own
+    // rotating 3D model.
+    function buildHorseMesh(skinKey) {
+        var s = skins[skinKey];
+        var group = new THREE.Group();
+        var hMat = new THREE.MeshStandardMaterial({color: s.body});
+        var hairMat = new THREE.MeshStandardMaterial({color: s.hair});
+        var b = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.5, 4.5), hMat); b.position.y = 3;
+        var n = new THREE.Mesh(new THREE.BoxGeometry(0.9, 2.5, 1.2), hMat); n.position.set(0, 4.8, -1.8); n.rotation.x = 0.6;
+        var h = new THREE.Mesh(new THREE.BoxGeometry(1.2, 1.2, 2.2), hMat); h.position.set(0, 5.8, -2.8);
+        var m = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.2, 1.2), hairMat); m.position.set(0, 5.2, -1.6);
+        var t = new THREE.Mesh(new THREE.BoxGeometry(0.5, 3.0, 0.5), hairMat); t.position.set(0, 3.2, 2.5); t.rotation.x = -0.5;
+        if (s.isSpotted) {
+            for (var i = 0; i < 8; i++) {
+                var spot = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.15), new THREE.MeshStandardMaterial({color: 0x333333}));
+                spot.position.set(1.11, 3 + (Math.random()-0.5)*1.5, (Math.random()-0.5)*3.5);
+                group.add(spot);
+            }
+        }
+        if (s.isUnicorn) {
+            var horn = new THREE.Mesh(new THREE.ConeGeometry(0.2, 1.5, 8), new THREE.MeshStandardMaterial({color: 0xffd700}));
+            horn.position.set(0, 6.8, -3.2); horn.rotation.x = -0.3;
+            group.add(horn);
+        }
+        for (var j = 0; j < 4; j++) {
+            var leg = new THREE.Mesh(new THREE.BoxGeometry(0.7, 2.2, 0.7), hMat);
+            leg.position.set(j%2?1.1:-1.1, 1.1, j<2?2.0:-2.0);
+            group.add(leg);
+        }
+        group.add(b, n, h, t, m);
+        group.position.y = -3.2; // center the horse within its own mini-scene
+        return group;
+    }
+
+    // Manages all the shop card mini-renderers: one shared
+    // requestAnimationFrame loop spins all the cards together and
+    // stops once the shop is closed (so invisible canvases aren't
+    // rendered for nothing).
+    var shopPreviews = []; // [{ scene, camera, renderer, group }]
+    var shopAnimRunning = false;
+    function stopShopPreviews() {
+        shopAnimRunning = false;
+        shopPreviews.forEach(function(p) { p.renderer.dispose(); });
+        shopPreviews = [];
+    }
+    function shopAnimLoop() {
+        if (!shopAnimRunning) return;
+        requestAnimationFrame(shopAnimLoop);
+        shopPreviews.forEach(function(p) {
+            p.group.rotation.y += 0.018;
+            p.renderer.render(p.scene, p.camera);
+        });
+    }
+    function createShopPreview(canvasEl, skinKey) {
+        var pScene = new THREE.Scene();
+        pScene.background = null;
+        var pCamera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+        pCamera.position.set(0, 1.5, 11);
+        pCamera.lookAt(0, 0, 0);
+        var pRenderer = new THREE.WebGLRenderer({ canvas: canvasEl, antialias: true, alpha: true });
+        var size = canvasEl.clientWidth || 140;
+        pRenderer.setSize(size, size, false);
+        pRenderer.setPixelRatio(window.devicePixelRatio);
+        pScene.add(new THREE.AmbientLight(0xffffff, 0.9));
+        var pLight = new THREE.DirectionalLight(0xffffff, 0.6);
+        pLight.position.set(4, 8, 6);
+        pScene.add(pLight);
+        var group = buildHorseMesh(skinKey);
+        group.scale.set(0.85, 0.85, 0.85);
+        pScene.add(group);
+        shopPreviews.push({ scene: pScene, camera: pCamera, renderer: pRenderer, group: group });
+    }
+
+    var road = new THREE.Mesh(new THREE.PlaneGeometry(60, 5000), new THREE.MeshStandardMaterial({color: 0x2e7d32}));
+    road.rotation.x = -Math.PI / 2; scene.add(road);
+
+    var obstacles = [];
+    function spawnObstacle(z) {
+        var g = new THREE.Group();
+        var wMat = new THREE.MeshStandardMaterial({color: 0x3e2723});
+        var bar = new THREE.Mesh(new THREE.BoxGeometry(16, 1.2, 1.2), wMat); bar.position.y = 2.8;
+        var p1 = new THREE.Mesh(new THREE.BoxGeometry(1.5, 6, 1.5), wMat); p1.position.set(7.5, 3, 0);
+        var p2 = new THREE.Mesh(new THREE.BoxGeometry(1.5, 6, 1.5), wMat); p2.position.set(-7.5, 3, 0);
+        g.add(bar, p1, p2); g.position.z = z; scene.add(g); obstacles.push(g);
+    }
+    for (var oi = 1; oi <= 10; oi++) spawnObstacle(-oi * 90);
+
+    var gameMode = null, currentLevelGoal = 0, currentLevelNum = 0, gameActive = false;
+    var speed = 0.8, score = 0, jumping = false, vY = 0, alive = true, stepTimer = 0;
+
+    // Polls the backend for new admin messages while the player is on
+    // any menu screen (not mid-run — see stopInbox at startGame), and
+    // shows a small badge on the HOME button when there is an unread
+    // one. This is a one-way inbox (admin -> player), matching the
+    // policy page's "no in-game chat system" wording: the player can
+    // only ever send fixed-choice reports (see openReportFlow), never
+    // free text — this poll is purely for reading what the admin sent.
+    var inboxPollTimer = null;
+    // The server's check_messages call marks every unread admin message
+    // as read AS PART OF answering the call (see backend: it flips
+    // readByPlayer to true and saves before returning). So readByPlayer
+    // in the response is never useful for "was there something new" —
+    // by the time we see it, it's already been marked read. Instead we
+    // keep our own last-seen admin-message id locally (in
+    // localStorage, so it survives a page reload) and compare: any
+    // admin message id we haven't seen before is what lights the badge.
+    function getSeenAdminMessageIds() {
+        try { return JSON.parse(localStorage.getItem('racingHorsesSeenMsgIds')) || []; } catch (e) { return []; }
+    }
+    function markAdminMessageIdsSeen(ids) {
+        var seen = getSeenAdminMessageIds();
+        var merged = seen.concat(ids.filter(function(id) { return seen.indexOf(id) === -1; }));
+        // Keep this bounded so it doesn't grow forever across a long
+        // play history.
+        if (merged.length > 200) merged = merged.slice(merged.length - 200);
+        localStorage.setItem('racingHorsesSeenMsgIds', JSON.stringify(merged));
+    }
+    function startInboxPoll() {
+        stopInboxPoll();
+        if (window.__demoMode || !session) return;
+        pollInboxOnce();
+        inboxPollTimer = setInterval(pollInboxOnce, 15000);
+    }
+    function stopInboxPoll() {
+        if (inboxPollTimer) { clearInterval(inboxPollTimer); inboxPollTimer = null; }
+    }
+    function pollInboxOnce() {
+        if (window.__demoMode || !session) return;
+        apiCall('check_messages', { auth: true }).then(function(r) {
+            if (!r.ok) return;
+            var msgs = r.data.messages || [];
+            var adminMsgs = msgs.filter(function(m) { return m.from === 'admin'; });
+            var seen = getSeenAdminMessageIds();
+            var hasNew = adminMsgs.some(function(m) { return seen.indexOf(m.id) === -1; });
+            var badge = document.getElementById('inboxBadge');
+            if (badge) badge.style.display = hasNew ? 'flex' : 'none';
+            window.__lastMessages = msgs;
+            // Only mark messages as "seen" once the player actually
+            // opens HOME and looks at them (see showHomePage), not
+            // just because the badge poll happened to run — otherwise
+            // the badge would clear itself in the background without
+            // the player ever having looked.
+        });
+    }
+
+    window.showMenu = function() {
+        gameActive = false; alive = false; sfxGallop.pause();
+        if (window.__demoMode) {
+            // Demo has no account — the SETTINGS/HOME menu can't be
+            // shown, everything there depends on session.state. Go
+            // straight into one run.
+            gameMode = 'simple';
+            startGame();
+            return;
+        }
+        startInboxPoll();
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.5); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white;">' +
+                '<div style="display:flex; gap:15px; margin-bottom:20px;">' +
+                    '<button id="btnSimple" style="width:120px; padding:10px; border-radius:10px; border:none; background:' + (gameMode === 'simple' ? '#00BFFF' : '#444') + '; color:white; cursor:pointer;">SIMPLE</button>' +
+                    '<button id="btnLevels" style="width:120px; padding:10px; border-radius:10px; border:none; background:#00CED1; color:white; cursor:pointer;">LEVELS</button>' +
+                    '<button id="btnEndless" style="width:120px; padding:10px; border-radius:10px; border:none; background:' + (gameMode === 'endless' ? '#00BFFF' : '#444') + '; color:white; cursor:pointer;">ENDLESS</button>' +
+                '</div>' +
+                '<button id="btnStart" style="width:335px; padding:25px; background:#1E90FF; color:white; border:none; border-radius:15px; font-size:28px; font-weight:bold; cursor:pointer; box-shadow: 0 8px #0056b3;">START</button>' +
+                '<button id="btnHome" style="width:335px; padding:15px; margin-top:20px; background:#4682B4; color:white; border:none; border-radius:10px; font-size:20px; cursor:pointer;">HOME (SKINS)</button>' +
+                '<div style="position:relative; width:335px; margin-top:12px;">' +
+                    '<button id="btnChat" style="width:335px; padding:15px; background:#333; color:white; border:none; border-radius:10px; font-size:18px; cursor:pointer;">CHAT WITH RACING HORSES</button>' +
+                    '<div id="inboxBadge" style="display:none; position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; background:#ff3b30; color:white; font-size:13px; font-weight:bold; align-items:center; justify-content:center; border:2px solid #111;">!</div>' +
+                '</div>' +
+                '<button id="btnSettings" style="width:335px; padding:15px; margin-top:12px; background:#333; color:white; border:none; border-radius:10px; font-size:18px; cursor:pointer;">SETTINGS / ACCOUNT</button>' +
+            '</div>';
+        document.getElementById('btnSimple').onclick = function() { gameMode = 'simple'; window.showMenu(); };
+        document.getElementById('btnEndless').onclick = function() { gameMode = 'endless'; window.showMenu(); };
+        document.getElementById('btnLevels').onclick = showLevelsMenu;
+        document.getElementById('btnStart').onclick = function() { if (gameMode) startGame(); else alert('Select Mode!'); };
+        document.getElementById('btnHome').onclick = showHomePage;
+        document.getElementById('btnChat').onclick = showChatPage;
+        document.getElementById('btnSettings').onclick = showSettingsPage;
+        pollInboxOnce();
+    };
+
+    function showLevelsMenu() {
+        var unlockedLevel = session.state.unlockedLevel;
+        var btns = "";
+        for (var i = 1; i <= 35; i++) {
+            var locked = i > unlockedLevel;
+            btns += '<button id="lv' + i + '" style="width:55px; height:55px; margin:4px; border-radius:8px; border:none; background:' + (locked?'#333':'#1E90FF') + '; color:white; cursor:' + (locked?'default':'pointer') + '; opacity:' + (locked?0.5:1) + '; font-size:18px;">' + (locked?'\uD83D\uDD12':i) + '</button>';
+        }
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.8); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white;">' +
+                '<h1 style="margin-bottom:15px;">LEVELS (1-35)</h1>' +
+                '<div style="display:flex; flex-wrap:wrap; justify-content:center; max-width:450px; margin-bottom:20px;">' + btns + '</div>' +
+                '<button id="btnLevelBack" style="width:200px; padding:15px; background:#444; color:white; border:none; border-radius:10px; cursor:pointer;">BACK</button>' +
+            '</div>';
+        for (var k = 1; k <= 35; k++) {
+            (function(levelNum) {
+                var b = document.getElementById('lv' + levelNum);
+                if (b && levelNum <= unlockedLevel) {
+                    b.onclick = function() { gameMode = 'level'; currentLevelNum = levelNum; currentLevelGoal = levelNum * 10; startGame(); };
+                }
+            })(k);
+        }
+        document.getElementById('btnLevelBack').onclick = window.showMenu;
+    }
+
+    function adminMessagesInnerHtml() {
+        var msgs = (window.__lastMessages || []).filter(function(m) { return m.from === 'admin'; });
+        if (!msgs.length) return '';
+        // Newest first, capped at 5 so this doesn't grow the page
+        // endlessly for a long-running account.
+        var shown = msgs.slice(-5).reverse();
+        var lines = shown.map(function(m) {
+            var d = new Date(m.timestamp);
+            var when = isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+            return '<div style="text-align:left; background:rgba(255,255,255,0.06); border-left:3px solid #00BFFF; padding:8px 10px; margin-bottom:6px; border-radius:4px;">' +
+                '<div style="font-size:10px; opacity:0.6; margin-bottom:2px;">FROM SUPPORT' + (when ? ' · ' + when : '') + '</div>' +
+                '<div style="font-size:13px;">' + escapeHtmlClient(m.text) + '</div>' +
+            '</div>';
+        }).join('');
+        return '<p style="font-size:11px; opacity:0.6; margin:0 0 8px; text-transform:uppercase; letter-spacing:0.5px;">Messages</p>' + lines;
+    }
+    // #homeMsgBlock is always rendered as a wrapper, even with nothing
+    // inside it, so showHomePage's later outerHTML refresh always has
+    // an element to find — including the very first time a message
+    // ever arrives for this account (when there was nothing to show a
+    // moment ago).
+    function adminMessagesHtml() {
+        var inner = adminMessagesInnerHtml();
+        return '<div id="homeMsgBlock" style="width:100%; max-width:380px; margin-bottom:' + (inner ? '18px' : '0') + ';">' + inner + '</div>';
+    }
+    function escapeHtmlClient(str) {
+        var div = document.createElement('div');
+        div.innerText = String(str);
+        return div.innerHTML;
+    }
+
+    function showHomePage() {
+        // Fetch the current message list on entry instead of waiting
+        // for the background poll (startInboxPoll) to eventually
+        // refresh window.__lastMessages — otherwise a player who taps
+        // HOME right after the menu loads could briefly see a stale
+        // (empty) messages block for one poll cycle (up to 15s).
+        if (!window.__demoMode && session) {
+            apiCall('check_messages', { auth: true }).then(function(r) {
+                if (r.ok) {
+                    window.__lastMessages = r.data.messages || [];
+                    var adminIds = window.__lastMessages.filter(function(m) { return m.from === 'admin'; }).map(function(m) { return m.id; });
+                    if (adminIds.length) markAdminMessageIdsSeen(adminIds);
+                    var badge = document.getElementById('inboxBadge');
+                    if (badge) badge.style.display = 'none';
+                    // Re-render just the messages block in place, since
+                    // the rest of the HOME screen (skin cards, 3D
+                    // previews) is already correct and shouldn't be
+                    // rebuilt just because a new message arrived.
+                    var msgBlock = document.getElementById('homeMsgBlock');
+                    if (msgBlock) msgBlock.outerHTML = adminMessagesHtml();
+                }
+            });
+        }
+        var owned = session.state.ownedSkins;
+        stopShopPreviews();
+        var cardsHtml = Object.keys(skins).map(function(s) {
+            var isOwned = owned.indexOf(s) !== -1;
+            var isSelected = session.state.selectedSkin === s;
+            var borderColor = isSelected ? '#00BFFF' : (isOwned ? '#666' : '#663');
+            var labelText = isOwned ? skins[s].label.split(' ')[0] : skins[s].label;
+            var cardWidth = skins[s].desc ? 220 : 140;
+            return '<div class="skinCard" data-skin="' + s + '" data-owned="' + (isOwned ? '1' : '0') + '" style="width:' + cardWidth + 'px; cursor:pointer; text-align:center;">' +
+                '<div style="width:140px; height:140px; margin:0 auto; border-radius:14px; border:3px solid ' + borderColor + '; background:radial-gradient(circle at 50% 40%, rgba(255,255,255,0.12), rgba(0,0,0,0.25)); overflow:hidden; position:relative;">' +
+                    '<canvas class="skinCanvas" style="width:100%; height:100%; display:block;"></canvas>' +
+                    (isOwned ? '' : '<div style="position:absolute; top:6px; right:8px; font-size:20px;">\uD83D\uDD12</div>') +
+                '</div>' +
+                '<p style="margin:8px 0 0; font-size:14px; font-weight:bold;">' + labelText + '</p>' +
+                (skins[s].desc ? '<p style="margin:6px 0 0; font-size:12px; line-height:1.45; color:#ffffff; opacity:1;">' + skins[s].desc + '</p>' : '') +
+                (isOwned ? '<button class="reportBtn" data-skin="' + s + '" style="margin-top:6px; padding:6px 10px; background:transparent; color:#aaa; border:1px solid #555; border-radius:8px; font-size:11px; cursor:pointer;">Report a problem</button>' : '') +
+            '</div>';
+        }).join('');
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.9); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; overflow-y:auto; padding: 20px 0;">' +
+                '<h1 style="color:#00BFFF; margin-bottom:5px;">STABLE</h1>' +
+                '<div style="background:rgba(255,255,255,0.1); padding:15px; border-radius:15px; text-align:center; margin-bottom:20px;">' +
+                    '<p style="margin:5px 0; font-size:22px; color:#FFD700;">\uD83D\uDD25 ENDLESS BEST: ' + session.state.bestScore + ' JUMPS</p>' +
+                    '<p style="margin:5px 0; opacity:0.8;">\uD83D\uDD13 LEVELS CLEARED: ' + (session.state.unlockedLevel - 1) + '</p>' +
+                '</div>' +
+                adminMessagesHtml() +
+                '<div id="skinList" style="display:flex; flex-wrap:wrap; justify-content:center; gap:14px; margin-bottom:16px; max-width:460px;">' + cardsHtml + '</div>' +
+                '<p style="max-width:340px; text-align:center; font-size:12px; opacity:0.6; line-height:1.5; margin:0 0 20px;">' +
+                    'Having an issue with a skin you bought? Tap "Report a problem" on it. Purchases are covered by our ' +
+                    '<a class="policyLink" href="' + POLICY_URL + '" target="_blank" rel="noopener">Refund Policy</a>.' +
+                '</p>' +
+                '<button id="btnBackHome" style="padding:15px 60px; background:#1E90FF; color:white; border-radius:10px; border:none; font-size:20px; font-weight:bold; cursor:pointer;">BACK</button>' +
+            '</div>';
+        // Each card gets its own canvas and its own Three.js mini-scene
+        // with a rotating horse in that skin, so you can see exactly
+        // how each coat looks in 3D, not just as text.
+        document.querySelectorAll('.skinCard').forEach(function(card) {
+            var skinKey = card.getAttribute('data-skin');
+            var isOwned = card.getAttribute('data-owned') === '1';
+            var canvasEl = card.querySelector('.skinCanvas');
+            createShopPreview(canvasEl, skinKey);
+            card.onclick = function(e) {
+                // Ignore clicks that landed on the "Report a problem"
+                // button inside the card — that has its own handler
+                // below and must not also trigger select/buy.
+                if (e.target.classList && e.target.classList.contains('reportBtn')) return;
+                isOwned ? selectSkin(skinKey) : buySkin(skinKey);
+            };
+        });
+        document.querySelectorAll('.reportBtn').forEach(function(btn) {
+            btn.onclick = function(e) {
+                e.stopPropagation();
+                openReportFlow(btn.getAttribute('data-skin'));
+            };
+        });
+        shopAnimRunning = true;
+        shopAnimLoop();
+        document.getElementById('btnBackHome').onclick = function() { stopShopPreviews(); window.showMenu(); };
+    }
+
+    function selectSkin(skinId) {
+        apiCall('save', { auth: true, body: { selectedSkin: skinId } }).then(function(r) {
+            if (r.ok) { session.state = r.data.state; applySkin(); showHomePage(); }
+        });
+    }
+
+    // ===================== CHAT WITH RACING HORSES =====================
+    // A dedicated "chat" screen, separate from the HOME message log and
+    // separate from the per-skin "Report a problem" flow above (neither
+    // of those is touched by this block). This shows the full back-and-
+    // forth as chat bubbles, and lets the player reply — but ONLY with
+    // pre-written phrases, never free text, using the exact same
+    // backend action ("report") and the exact same fixed codes
+    // (REPORT_REASONS / REPORT_SUBCHOICES on the server) that the
+    // per-skin report flow already uses. This is intentional: the
+    // server has no other action that accepts player-authored text, so
+    // "pre-written phrases only" is enforced server-side no matter
+    // which screen sends them from.
+    var chatPendingSubChoice = false; // true while showing the want_item/want_refund follow-up
+    var chatSending = false;
+
+    function showChatPage() {
+        stopShopPreviews();
+        chatPendingSubChoice = false;
+        // Always fetch the latest thread on entry (same reasoning as
+        // showHomePage: don't wait on the background 15s poll, or the
+        // player could open the chat right after the badge lit up and
+        // see a stale/empty thread for a few seconds).
+        apiCall('check_messages', { auth: true }).then(function(r) {
+            if (r.ok) {
+                window.__lastMessages = r.data.messages || [];
+                var adminIds = window.__lastMessages.filter(function(m) { return m.from === 'admin'; }).map(function(m) { return m.id; });
+                if (adminIds.length) markAdminMessageIdsSeen(adminIds);
+                var badge = document.getElementById('inboxBadge');
+                if (badge) badge.style.display = 'none';
+            }
+            renderChatPage();
+        });
+        renderChatPage(); // render immediately with whatever we already have, then the call above refreshes it
+    }
+
+    function chatBubblesHtml() {
+        var msgs = window.__lastMessages || [];
+        if (!msgs.length) {
+            return '<p style="opacity:0.5; text-align:center; margin-top:30px;">No messages yet. Pick something below to start.</p>';
+        }
+        return msgs.map(function(m) {
+            var isAdmin = m.from === 'admin';
+            var d = new Date(m.timestamp);
+            var when = isNaN(d.getTime()) ? '' : d.toLocaleString();
+            return '<div style="display:flex; justify-content:' + (isAdmin ? 'flex-start' : 'flex-end') + '; margin-bottom:10px;">' +
+                '<div style="max-width:78%; background:' + (isAdmin ? '#333' : '#1E90FF') + '; color:white; padding:10px 14px; border-radius:14px; ' + (isAdmin ? 'border-bottom-left-radius:4px;' : 'border-bottom-right-radius:4px;') + '">' +
+                    '<div style="font-size:10px; opacity:0.65; margin-bottom:3px;">' + (isAdmin ? 'RACING HORSES' : 'YOU') + (when ? ' · ' + when : '') + '</div>' +
+                    '<div style="font-size:14px; line-height:1.4;">' + escapeHtmlClient(m.text) + '</div>' +
+                '</div>' +
+            '</div>';
+        }).join('');
+    }
+
+    // The fixed set of reply phrases shown under the chat log. This is
+    // the general-purpose entry point (reached from the main menu, not
+    // tied to any one skin), so unlike openReportFlow it doesn't
+    // preface these with "Skin: X" — it's the same three top-level
+    // choices, then the same want_item/want_refund follow-up.
+    function chatQuickRepliesHtml() {
+        if (chatSending) {
+            return '<p style="text-align:center; opacity:0.7; padding:14px 0;">Sending...</p>';
+        }
+        if (chatPendingSubChoice) {
+            return '<p style="font-size:11px; opacity:0.6; text-align:center; margin:0 0 8px;">Choose one:</p>' +
+                '<button class="chatQuickBtn" data-code="paid_not_received" data-sub="want_item" style="width:100%; padding:14px; margin-bottom:8px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:14px; cursor:pointer; text-align:left;">I want the item I paid for</button>' +
+                '<button class="chatQuickBtn" data-code="paid_not_received" data-sub="want_refund" style="width:100%; padding:14px; margin-bottom:8px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:14px; cursor:pointer; text-align:left;">I want a refund for what I paid</button>' +
+                '<button id="btnChatSubBack" style="width:100%; padding:12px; background:#444; color:white; border:none; border-radius:10px; font-size:13px; cursor:pointer;">BACK</button>';
+        }
+        return '<p style="font-size:11px; opacity:0.6; text-align:center; margin:0 0 8px;">Choose one:</p>' +
+            '<button class="chatQuickBtn" data-code="paid_not_received" style="width:100%; padding:14px; margin-bottom:8px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:14px; cursor:pointer; text-align:left;">I paid for a skin but didn\'t receive it</button>' +
+            '<button class="chatQuickBtn" data-code="dont_like_skin" style="width:100%; padding:14px; margin-bottom:8px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:14px; cursor:pointer; text-align:left;">I don\'t like how a skin looks or works</button>' +
+            '<button class="chatQuickBtn" data-code="misunderstood_description" style="width:100%; padding:14px; margin-bottom:8px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:14px; cursor:pointer; text-align:left;">I misunderstood a skin\'s description</button>';
+    }
+
+    function renderChatPage() {
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background:#111; display:flex; flex-direction:column; pointer-events:auto; color:white; box-sizing:border-box;">' +
+                '<div style="padding:16px 16px 10px; display:flex; align-items:center; gap:10px; border-bottom:1px solid #333;">' +
+                    '<button id="btnChatBack" style="background:transparent; border:none; color:#00BFFF; font-size:22px; cursor:pointer; padding:0 6px;">\u2190</button>' +
+                    '<h1 style="color:#00BFFF; font-size:20px; margin:0;">Chat with Racing Horses</h1>' +
+                '</div>' +
+                '<div id="chatLog" style="flex:1; overflow-y:auto; padding:16px;">' + chatBubblesHtml() + '</div>' +
+                '<div id="chatQuickReplies" style="padding:12px 16px; border-top:1px solid #333; background:#0c0c0c;">' + chatQuickRepliesHtml() + '</div>' +
+            '</div>';
+        document.getElementById('btnChatBack').onclick = window.showMenu;
+        wireChatQuickReplies();
+        var log = document.getElementById('chatLog');
+        if (log) log.scrollTop = log.scrollHeight;
+    }
+
+    function wireChatQuickReplies() {
+        document.querySelectorAll('.chatQuickBtn').forEach(function(btn) {
+            btn.onclick = function() {
+                var code = btn.getAttribute('data-code');
+                var sub = btn.getAttribute('data-sub');
+                if (code === 'paid_not_received' && sub === null) {
+                    chatPendingSubChoice = true;
+                    renderChatPage();
+                    return;
+                }
+                sendChatReply(code, sub === null ? undefined : sub);
+            };
+        });
+        var backBtn = document.getElementById('btnChatSubBack');
+        if (backBtn) backBtn.onclick = function() { chatPendingSubChoice = false; renderChatPage(); };
+    }
+
+    // Sends one of the fixed phrases through the same "report" action
+    // the per-skin flow uses, but stays on the chat screen afterward
+    // (appending the new message to the visible log) instead of jumping
+    // to a separate "Report Sent" confirmation screen — that's the
+    // right behavior for a chat, where the sent message should just
+    // show up in the thread.
+    function sendChatReply(reportCode, subChoice) {
+        chatSending = true;
+        chatPendingSubChoice = false;
+        renderChatPage();
+        var body = { reportCode: reportCode };
+        if (subChoice !== undefined) body.subChoice = subChoice;
+        apiCall('report', { auth: true, body: body }).then(function(r) {
+            chatSending = false;
+            if (r.ok) {
+                session.state = r.data.state;
+                // Re-fetch the thread so the log includes the message we
+                // just sent (report doesn't return the messages array
+                // itself, only check_messages does).
+                apiCall('check_messages', { auth: true }).then(function(r2) {
+                    if (r2.ok) window.__lastMessages = r2.data.messages || [];
+                    renderChatPage();
+                });
+            } else {
+                renderChatPage();
+                alert(r.data.error || 'Could not send. Please try again.');
+            }
+        });
+    }
+    // =================== END CHAT WITH RACING HORSES ===================
+
+
+    // Fixed-choice only, matching the backend's REPORT_REASONS /
+    // REPORT_SUBCHOICES tables exactly (see server code): the player
+    // never types free text anywhere in this flow, only picks between
+    // pre-written buttons. Each button's data-code must be a key the
+    // server recognizes, or the "report" call is rejected with 400.
+    var reportSkinContext = null;
+    function openReportFlow(skinId) {
+        reportSkinContext = skinId;
+        stopShopPreviews();
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.92); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+                '<h1 style="color:#00BFFF; font-size:24px; margin-bottom:6px; text-align:center;">Report a Problem</h1>' +
+                '<p style="opacity:0.7; font-size:13px; margin-bottom:22px; text-align:center;">Skin: ' + skinId.toUpperCase() + '. Choose the option that matches your issue:</p>' +
+                '<button class="reportChoice" data-code="paid_not_received" style="width:320px; padding:16px; margin-bottom:10px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer; text-align:left;">I paid for this skin but didn\'t receive it</button>' +
+                '<button class="reportChoice" data-code="dont_like_skin" style="width:320px; padding:16px; margin-bottom:10px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer; text-align:left;">I don\'t like how this skin looks or works</button>' +
+                '<button class="reportChoice" data-code="misunderstood_description" style="width:320px; padding:16px; margin-bottom:20px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer; text-align:left;">I misunderstood the skin\'s description</button>' +
+                '<button id="btnReportCancel" style="width:320px; padding:14px; background:#444; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer;">CANCEL</button>' +
+            '</div>';
+        document.querySelectorAll('.reportChoice').forEach(function(btn) {
+            btn.onclick = function() {
+                var code = btn.getAttribute('data-code');
+                if (code === 'paid_not_received') {
+                    openReportSubChoice();
+                } else {
+                    sendReport(code, undefined);
+                }
+            };
+        });
+        document.getElementById('btnReportCancel').onclick = function() { showHomePage(); };
+    }
+
+    function openReportSubChoice() {
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.92); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+                '<h1 style="color:#00BFFF; font-size:24px; margin-bottom:6px; text-align:center;">What would you like?</h1>' +
+                '<p style="opacity:0.7; font-size:13px; margin-bottom:22px; text-align:center;">Skin: ' + reportSkinContext.toUpperCase() + '</p>' +
+                '<button class="subChoice" data-code="want_item" style="width:320px; padding:16px; margin-bottom:10px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer; text-align:left;">I want the item I paid for</button>' +
+                '<button class="subChoice" data-code="want_refund" style="width:320px; padding:16px; margin-bottom:20px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer; text-align:left;">I want a refund for what I paid</button>' +
+                '<button id="btnSubCancel" style="width:320px; padding:14px; background:#444; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer;">BACK</button>' +
+            '</div>';
+        document.querySelectorAll('.subChoice').forEach(function(btn) {
+            btn.onclick = function() { sendReport('paid_not_received', btn.getAttribute('data-code')); };
+        });
+        document.getElementById('btnSubCancel').onclick = function() { openReportFlow(reportSkinContext); };
+    }
+
+    function sendReport(reportCode, subChoice) {
+        var body = { reportCode: reportCode };
+        if (subChoice !== undefined) body.subChoice = subChoice;
+        ui.innerHTML = '<div style="width:100%; height:100%; background: rgba(0,0,0,0.92); display:flex; align-items:center; justify-content:center; color:white;"><p>Sending...</p></div>';
+        apiCall('report', { auth: true, body: body }).then(function(r) {
+            if (r.ok) {
+                session.state = r.data.state;
+                renderReportSentScreen();
+            } else {
+                ui.innerHTML =
+                    '<div style="width:100%; height:100%; background: rgba(0,0,0,0.92); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+                        '<p style="color:#ff5555; text-align:center; margin-bottom:20px;">' + (r.data.error || 'Could not send your report. Please try again.') + '</p>' +
+                        '<button id="btnReportErrBack" style="width:280px; padding:14px; background:#444; color:white; border:none; border-radius:10px; font-size:15px; cursor:pointer;">BACK</button>' +
+                    '</div>';
+                document.getElementById('btnReportErrBack').onclick = showHomePage;
+            }
+        });
+    }
+
+    function renderReportSentScreen() {
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.92); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+                '<h1 style="color:#00BFFF; font-size:26px; margin-bottom:10px; text-align:center;">Report Sent</h1>' +
+                '<p style="opacity:0.8; text-align:center; max-width:300px; margin-bottom:26px; line-height:1.5;">We\'ve received your report and will follow up here in the game. You can check for a reply from the HOME screen.</p>' +
+                '<button id="btnReportDone" style="width:300px; padding:18px; background:#1E90FF; color:white; border-radius:12px; border:none; font-size:18px; font-weight:bold; cursor:pointer;">OK</button>' +
+            '</div>';
+        document.getElementById('btnReportDone').onclick = showHomePage;
+    }
+    // =================== END REPORT-A-PROBLEM FLOW ===================
+
+    function buySkin(skinId) {
+        if (!window.Paddle) { alert('Payment system is not available right now. Please try again later.'); return; }
+        var priceId = PADDLE_PRICE_IDS[skinId];
+        if (!priceId || priceId.indexOf('pri_REPLACE') === 0) { alert('This skin is not set up for purchase yet.'); return; }
+        showPurchaseConsent(skinId, priceId);
+    }
+
+    // Confirmation screen shown before the Paddle checkout actually
+    // opens. Same consent line as the auth screen: pressing CONFIRM
+    // PURCHASE is what counts as agreeing, the link lets the player
+    // read the full policies first.
+    function showPurchaseConsent(skinId, priceId) {
+        stopShopPreviews();
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.92); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+                '<h1 style="color:#00BFFF; font-size:24px; margin-bottom:6px; text-align:center;">Confirm Purchase</h1>' +
+                '<p style="opacity:0.85; font-size:16px; margin-bottom:20px; text-align:center;">' + skins[skinId].label + '</p>' +
+                '<button id="btnConfirmPurchase" style="width:300px; padding:18px; background:#1E90FF; color:white; border-radius:12px; border:none; font-size:18px; font-weight:bold; cursor:pointer;">CONFIRM PURCHASE</button>' +
+                '<button id="btnCancelPurchase" style="width:300px; padding:14px; margin-top:12px; background:#444; color:white; border-radius:10px; border:none; font-size:15px; cursor:pointer;">CANCEL</button>' +
+                policyConsentHtml() +
+            '</div>';
+        document.getElementById('btnConfirmPurchase').onclick = function() { openPaddleCheckout(skinId, priceId); };
+        document.getElementById('btnCancelPurchase').onclick = showHomePage;
+    }
+
+    function openPaddleCheckout(skinId, priceId) {
+        // This version works with TWO servers:
+        //  - this frontend never grants a skin itself — it no longer
+        //    has that ability at all;
+        //  - customData.username and customData.skin go to Paddle,
+        //    Paddle then sends them in a webhook to a SEPARATE server
+        //    (Server 1), which checks Paddle's signature and only then
+        //    writes the skin to jsonbin itself;
+        //  - here we just open the checkout window and then wait for
+        //    the skin to show up in the account state (polling /state
+        //    on Server 2, which only reads what Server 1 wrote).
+        Paddle.Checkout.open({
+            items: [{ priceId: priceId, quantity: 1 }],
+            customData: { username: session.state.username, skin: skinId },
+            settings: { displayMode: "overlay", theme: "dark" }
+        });
+
+        var waited = 0;
+        var waitInterval = setInterval(function() {
+            waited += 3000;
+            apiCall('state', { auth: true }).then(function(r) {
+                if (r.ok && r.data.state.ownedSkins.indexOf(skinId) !== -1) {
+                    session.state = r.data.state;
+                    clearInterval(waitInterval);
+                    showHomePage();
+                } else if (waited >= 120000) {
+                    // 2 minutes — if the payment is real, the webhook
+                    // usually arrives within seconds; longer than that
+                    // means either the player closed the checkout
+                    // window or something went wrong
+                    clearInterval(waitInterval);
+                }
+            });
+        }, 3000);
+    }
+
+    function showSettingsPage() {
+        ui.innerHTML =
+            '<div style="width:100%; height:100%; background: rgba(0,0,0,0.9); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white;">' +
+                '<h1 style="color:#00BFFF; margin-bottom:5px;">SETTINGS</h1>' +
+                '<p style="opacity:0.8; margin-bottom:25px;">Signed in as: ' + session.state.username + '</p>' +
+                '<button id="btnSwitchAccount" style="width:300px; padding:18px; margin-bottom:12px; background:#1E90FF; color:white; border:none; border-radius:10px; font-size:18px; cursor:pointer;">SWITCH ACCOUNT</button>' +
+                '<button id="btnNewAccount" style="width:300px; padding:18px; margin-bottom:20px; background:#00CED1; color:white; border:none; border-radius:10px; font-size:18px; cursor:pointer;">CREATE NEW ACCOUNT</button>' +
+                '<button id="btnSettingsBack" style="width:300px; padding:15px; background:#444; color:white; border:none; border-radius:10px; font-size:16px; cursor:pointer;">BACK</button>' +
+                '<p style="max-width:300px; text-align:center; font-size:12px; opacity:0.6; line-height:1.5; margin-top:22px;">' +
+                    '<a class="policyLink" href="' + POLICY_URL + '" target="_blank" rel="noopener">Refund Policy, Privacy Policy and Terms of Service</a>' +
+                '</p>' +
+            '</div>';
+        document.getElementById('btnSwitchAccount').onclick = function() { showAuthScreen('login'); };
+        document.getElementById('btnNewAccount').onclick = function() { showAuthScreen('register'); };
+        document.getElementById('btnSettingsBack').onclick = window.showMenu;
+    }
+
+    function startGame() {
+        stopInboxPoll();
+        obstacles.forEach(function(f, i) { f.position.z = -(i + 1) * 90; });
+        score = 0; speed = 0.8; alive = true; gameActive = true; jumping = false; horse.position.y = 0;
+        ui.innerHTML = '<div id="sc" style="position:absolute; top:30px; left:30px; color:white; font-size:40px; font-weight:bold; text-shadow:3px 3px #1E90FF;">SCORE: 0 ' + (gameMode==='level'?'/ '+currentLevelGoal:'') + '</div>' +
+            '<button id="jb" style="position:absolute; bottom:50px; left:50%; transform:translateX(-50%); width:280px; height:120px; background:#1E90FF; border:6px solid #fff; border-radius:35px; color:white; font-size:50px; font-weight:bold; cursor:pointer; pointer-events:auto;">JUMP!</button>';
+        document.getElementById('jb').onpointerdown = function(e) { e.preventDefault(); if (!jumping && alive) { jumping = true; vY = 1.15; sfxNeigh.play(); } };
+        sfxGallop.play(); loop();
+    }
+
+    function showResult(win) {
+        gameActive = false; sfxGallop.pause();
+        if (window.__demoMode) {
+            // Demo: no account exists, session === null, so
+            // session.state must not be touched at all. One run — then
+            // straight to the prompt to register or log in, instead of
+            // the regular result screen.
+            win ? sfxWin.play() : sfxLose.play();
+            renderDemoEndScreen(win);
+            return;
+        }
+        var finish = function() { renderResultScreen(win); };
+        if (win) {
+            sfxWin.play();
+            if (gameMode === 'level' && currentLevelNum === session.state.unlockedLevel) {
+                apiCall('save', { auth: true, body: { clearedLevel: currentLevelNum } }).then(function(r) { if (r.ok) session.state = r.data.state; finish(); });
+                return;
+            }
+        } else {
+            sfxLose.play();
+            if (gameMode === 'endless' && score > session.state.bestScore) {
+                apiCall('save', { auth: true, body: { bestScore: score } }).then(function(r) { if (r.ok) session.state = r.data.state; finish(); });
+                return;
+            }
+        }
+        finish();
+    }
+
+    function renderDemoEndScreen(win) {
+        ui.innerHTML = '<div style="width:100%; height:100%; background:rgba(0,0,0,0.92); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white; padding:20px; box-sizing:border-box;">' +
+            '<h1 style="color:#00BFFF; font-size:54px; text-align:center; margin-bottom:5px;">' + (win?'VICTORY! \uD83C\uDFC6':'GAME OVER') + '</h1>' +
+            '<p style="opacity:0.85; text-align:center; max-width:320px; margin-bottom:30px; font-size:18px; line-height:1.4;">Want to keep playing? Create a free Racing Horses Account or log in to save your progress and skins.</p>' +
+            '<button id="btnDemoRegister" style="width:320px; padding:22px; background:#1E90FF; color:white; border-radius:15px; font-size:20px; font-weight:bold; cursor:pointer; border:none; margin-bottom:14px;">CREATE FREE ACCOUNT</button>' +
+            '<button id="btnDemoLogin" style="width:320px; padding:16px; background:transparent; color:#00BFFF; border:2px solid #00BFFF; border-radius:12px; font-size:17px; cursor:pointer;">I already have an account</button>' +
+        '</div>';
+        document.getElementById('btnDemoRegister').onclick = function() { window.__demoMode = false; showAuthScreen('register'); };
+        document.getElementById('btnDemoLogin').onclick = function() { window.__demoMode = false; showAuthScreen('login'); };
+    }
+
+    function renderResultScreen(win) {
+        ui.innerHTML = '<div style="width:100%; height:100%; background:rgba(0,0,0,0.9); display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:auto; color:white;">' +
+            '<h1 style="color:#00BFFF; font-size:70px; text-align:center;">' + (win?'VICTORY! \uD83C\uDFC6':'GAME OVER') + '</h1>' +
+            '<button id="btnResBack" style="width:320px; padding:25px; background:#00BFFF; color:white; border-radius:15px; font-size:22px; font-weight:bold; cursor:pointer; border:none;">BACK TO MENU</button>' +
+        '</div>';
+        document.getElementById('btnResBack').onclick = window.showMenu;
+    }
+
+    function loop() {
+        if (!alive || !gameActive) return;
+        requestAnimationFrame(loop);
+        stepTimer++;
+        if (!jumping && stepTimer % 12 === 0) playHoofStep();
+        road.position.z += speed; if (road.position.z > 500) road.position.z = 0;
+        obstacles.forEach(function(f) {
+            f.position.z += speed;
+            if (f.position.z > -2.8 && f.position.z < 2.8 && horse.position.y < 2.5) { alive = false; showResult(false); }
+            if (f.position.z > 40) {
+                f.position.z = -860; score++; speed += 0.005;
+                document.getElementById('sc').innerText = "SCORE: " + score + (gameMode==='level'?' / '+currentLevelGoal:'');
+                if (gameMode==='simple' && score>=10) showResult(true);
+                if (gameMode==='level' && score>=currentLevelGoal) showResult(true);
+            }
+        });
+        if (jumping) { horse.position.y += vY; vY -= 0.06; if (horse.position.y <= 0) { horse.position.y = 0; jumping = false; } }
+        else { horse.position.y = Math.abs(Math.sin(Date.now()*0.015)) * 0.6; }
+        renderer.render(scene, camera);
+    }
+
+    camera.position.set(0, 22, 45);
+    camera.lookAt(0, 6, 0);
+    if (window.__autoStartSimple) {
+        window.__autoStartSimple = false;
+        gameMode = 'simple';
+        startGame();
+    } else {
+        window.showMenu();
+    }
+}
+
+function showMenu() {
+    if (!window.__gameInited) { window.__gameInited = true; initGame(); }
+    else { window.showMenu(); }
+}
+
+window.addEventListener('load', initEngine);
+</script>
+</body>
+</html>
